@@ -1,3 +1,4 @@
+import os
 def main():
     # Получаем порт Render
     port = int(os.environ.get('PORT', '10000'))
