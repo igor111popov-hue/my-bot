@@ -1,19 +1,3 @@
-# --- ВЕБ-СЕРВЕР ДЛЯ RENDER ---
-import threading
-from flask import Flask
-
-app = Flask(__name__)
-
-@app.route('/')
-def home():
-    return "Bot is alive!"
-
-def run_web():
-    import os
-    port = int(os.environ.get('PORT', 10000))
-    app.run(host='0.0.0.0', port=port)
-
-threading.Thread(target=run_web).start()
 import os
 import sqlite3
 from datetime import datetime
@@ -23,7 +7,10 @@ from telebot import types
 import random
 import string
 import time
+import threading
+from flask import Flask
 
+# --- ЗАГРУЗКА НАСТРОЕК ---
 load_dotenv()
 TOKEN = os.getenv('BOT_TOKEN')
 BOT_LINK = os.getenv('BOT_LINK')
@@ -31,6 +18,19 @@ CHANNEL_ID = os.getenv('CHANNEL_ID')
 ADMIN_ID = int(os.getenv('ADMIN_ID'))
 
 bot = telebot.TeleBot(TOKEN)
+
+# --- ВЕБ-СЕРВЕР ДЛЯ RENDER (чтобы не выключался) ---
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return "Bot is alive!"
+
+def run_web():
+    port = int(os.environ.get('PORT', 10000))
+    app.run(host='0.0.0.0', port=port)
+
+threading.Thread(target=run_web).start()
 
 # --- БАЗА ДАННЫХ ---
 conn = sqlite3.connect('referrals.db', check_same_thread=False)
@@ -89,40 +89,16 @@ def get_rank(ref_count):
 def generate_anon_id():
     return ''.join(random.choices(string.ascii_lowercase + string.digits, k=8))
 
-# --- СОВРЕМЕННЫЕ ТЕМЫ ---
+# --- УМНЫЙ ПОМОЩНИК ---
 def get_smart_reply(text, mode):
     text = text.lower()
     replies = {
-        "обычный": {
-            "привет": "Здравствуйте! Чем я могу вам помочь?",
-            "как дела": "У меня всё отлично, спасибо! Готов помогать вам дальше.",
-            "что ты умеешь": "Я могу показать вашу статистику, топ рефереров, конкурсы, партнеров и многое другое. Просто нажмите /menu.",
-            "баланс": "Ваш баланс можно посмотреть в профиле (кнопка 'Профиль' в меню).",
-            "спасибо": "Всегда пожалуйста! Рад был помочь."
-        },
-        "смешной": {
-            "привет": "Йоу! 😂 Чё как, бро? Я тут как тут, готов шутить и помогать!",
-            "как дела": "Дела краш! Только что выиграл в рулетку у самого себя. 😜",
-            "что ты умеешь": "Я умею всё, кроме готовки борща. Ну и ладно! Жми /menu, там всё есть. 🍲",
-            "баланс": "Твой баланс? Сейчас посмотрю... Ой, он у тебя как настроение — меняется! 😄 Загляни в профиль.",
-            "спасибо": "Обращайся! Я тут за еду (шутка, за баллы). 😉"
-        },
-        "грубый": {
-            "привет": "Ну здарова, чё надо?",
-            "как дела": "По кайфу. Тебе какая разница, спрашиваешь тут...",
-            "что ты умеешь": "Много чего, блин. Напиши /menu и не тупи, ёпт.",
-            "баланс": "Сам посмотри в профиле, что я тебе, справочная что ли?",
-            "спасибо": "Да не за что, вали уже отсюда."
-        },
-        "мемный": {
-            "привет": "Йоу! 🕶️ Чё как? Я в ударе сегодня. Краш?",
-            "как дела": "Дела огонь 🔥, пушка, бомба! Как в мемах про кота, всё зашибись.",
-            "что ты умеешь": "Я как швейцарский нож, только в Telegram. Жми /menu, там всё. Инфа сотка. 🚀",
-            "баланс": "Баллы? Это как лайки в тиктоке, только круче. Смотри в профиле. Изи катка. 📱",
-            "спасибо": "Не за что, братан. Обращайся. Жиза. ✌️"
-        }
+        "обычный": {"привет": "Здравствуйте! Чем я могу вам помочь?", "как дела": "У меня всё отлично, спасибо!", "что ты умеешь": "Я могу показать статистику, конкурсы и многое другое. Нажмите /menu.", "спасибо": "Всегда пожалуйста!"},
+        "смешной": {"привет": "Привет-привет! 😂 Готов шутить!", "как дела": "Дела супер! 😜", "что ты умеешь": "Всё, кроме борща! Жми /menu. 🍲", "спасибо": "Обращайся! 😉"},
+        "грубый": {"привет": "Ну здарова. Чего надо?", "как дела": "Нормально. Тебе какая разница?", "что ты умеешь": "Много чего. Напиши /menu и не тупи.", "спасибо": "Да не за что. Вали."},
+        "мемный": {"привет": "Йоу! 🕶️ Чё как?", "как дела": "Огонь 🔥, как в мемах.", "что ты умеешь": "Я как швейцарский нож. Жми /menu. 🚀", "спасибо": "Не за что, братан. ✌️"}
     }
-    default_reply = "Извини, я не понял вопрос. Попробуй спросить иначе или напиши /menu."
+    default_reply = "Извини, я не понял. Напиши /menu."
     mode_replies = replies.get(mode, replies["обычный"])
     for key in mode_replies:
         if key in text: return mode_replies[key]
@@ -184,22 +160,7 @@ def handle_text(message):
     bot.send_chat_action(message.chat.id, 'typing')
     time.sleep(0.5)
     reply = get_smart_reply(message.text, user[9])
-    bot.reply_to(message, reply)# --- СМЕНА ТЕМЫ ---
-@bot.message_handler(commands=['mode'])
-def change_mode(message):
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(types.InlineKeyboardButton("😊 Обычный", callback_data="mode_обычный"))
-    markup.add(types.InlineKeyboardButton("😂 Смешной", callback_data="mode_смешной"))
-    markup.add(types.InlineKeyboardButton("😡 Грубый", callback_data="mode_грубый"))
-    markup.add(types.InlineKeyboardButton("🤪 Мемный", callback_data="mode_мемный"))
-    bot.reply_to(message, "🤖 **Выбери стиль общения:**", reply_markup=markup, parse_mode='Markdown')
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('mode_'))
-def set_mode(call):
-    new_mode = call.data.replace('mode_', '')
-    cursor.execute("UPDATE users SET ai_mode = ? WHERE user_id = ?", (new_mode, call.from_user.id))
-    conn.commit()
-    bot.answer_callback_query(call.id, f"✅ Режим: {new_mode}")
+    bot.reply_to(message, reply)
 
 # --- МЕНЮ ---
 @bot.callback_query_handler(func=lambda call: call.data == "open_menu")
@@ -207,6 +168,7 @@ def set_mode(call):
 def user_menu(message_or_call):
     chat_id = message_or_call.chat.id if hasattr(message_or_call, 'chat') else message_or_call.message.chat.id
     if isinstance(message_or_call, types.CallbackQuery): bot.answer_callback_query(message_or_call.id)
+    
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(types.InlineKeyboardButton("👤 Профиль", callback_data="my_profile"))
     markup.add(types.InlineKeyboardButton("🏆 Топ", callback_data="top_10"))
@@ -228,7 +190,14 @@ def ai_mode_menu(call):
     markup.add(types.InlineKeyboardButton("🤪 Мемный", callback_data="mode_мемный"))
     bot.edit_message_text("🤖 **Выбери стиль:**", chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=markup, parse_mode='Markdown')
 
-# --- ДЕЙСТВИЯ В МЕНЮ ---
+@bot.callback_query_handler(func=lambda call: call.data.startswith('mode_'))
+def set_mode(call):
+    new_mode = call.data.replace('mode_', '')
+    cursor.execute("UPDATE users SET ai_mode = ? WHERE user_id = ?", (new_mode, call.from_user.id))
+    conn.commit()
+    bot.answer_callback_query(call.id, f"✅ Режим: {new_mode}")
+
+# --- ДЕЙСТВИЯ ---
 @bot.callback_query_handler(func=lambda call: call.data in ['my_profile', 'top_10', 'roulette', 'daily_bonus', 'contests_list', 'partners_list', 'withdraw', 'how_invite', 'check_sub'])
 def menu_actions(call):
     user_id = call.from_user.id
@@ -285,56 +254,6 @@ def menu_actions(call):
     elif call.data == 'how_invite':
         bot.reply_to(call.message, "📖 **Как приглашать:**\n1. Копируй реф. ссылку.\n2. Кидай другу.\n3. Друг подписывается.\n4. Ты получаешь баллы!")
 
-# --- АНОНИМНЫЕ ВОПРОСЫ ---
-@bot.message_handler(func=lambda message: message.text.startswith('/start anon_'))
-def start_anon(message):
-    anon_id = message.text.split('_')[1]
-    cursor.execute("SELECT user_id FROM users WHERE anon_id = ?", (anon_id,))
-    target = cursor.fetchone()
-    if not target: return bot.reply_to(message, "❌ Ссылка недействительна.")
-    bot.reply_to(message, "🕵️ **Анонимный режим!**\nНапиши вопрос. Для отмены /cancel")
-    bot.register_next_step_handler(message, send_anon, target[0])
-
-def send_anon(message, target_id):
-    if message.text == '/cancel': return bot.reply_to(message, "❌ Отменено.")
-    cursor.execute("INSERT INTO anon_messages (to_user_id, from_user_id, message) VALUES (?, ?, ?)", (target_id, message.from_user.id, message.text))
-    conn.commit()
-    msg_id = cursor.lastrowid
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(types.InlineKeyboardButton("💬 Ответить", callback_data=f"reply_anon_{msg_id}"))
-    markup.add(types.InlineKeyboardButton("🚫 Блок", callback_data=f"block_anon_{msg_id}"))
-    try:
-        bot.send_message(target_id, f"🕵️ **Аноним:**\n\n{message.text}", reply_markup=markup)
-        bot.reply_to(message, "✅ Отправлено!")
-    except: bot.reply_to(message, "❌ Ошибка (получатель заблокировал).")
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('reply_anon_'))
-def reply_anon(call):
-    msg_id = int(call.data.split('_')[2])
-    cursor.execute("SELECT from_user_id FROM anon_messages WHERE id = ?", (msg_id,))
-    res = cursor.fetchone()
-    if not res: return bot.answer_callback_query(call.id, "Ошибка")
-    bot.answer_callback_query(call.id, "Напиши ответ:")
-    msg = bot.send_message(call.message.chat.id, "Введи ответ:")
-    bot.register_next_step_handler(msg, send_reply, res[0])
-
-def send_reply(message, from_user_id):
-    try:
-        bot.send_message(from_user_id, f"💌 **Ответ:**\n\n{message.text}")
-        bot.reply_to(message, "✅ Отправлено!")
-    except: bot.reply_to(message, "❌ Заблокировал бота.")
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('block_anon_'))
-def block_anon(call):
-    msg_id = int(call.data.split('_')[2])
-    cursor.execute("SELECT from_user_id FROM anon_messages WHERE id = ?", (msg_id,))
-    res = cursor.fetchone()
-    if res:
-        cursor.execute("UPDATE users SET is_banned = 1 WHERE user_id = ?", (res[0],))
-        conn.commit()
-        bot.answer_callback_query(call.id, "🚫 Заблокирован!")
-        bot.edit_message_text("🚫 Пользователь заблокирован.", chat_id=call.message.chat.id, message_id=call.message.message_id)
-
 # --- АДМИНКА ---
 @bot.message_handler(commands=['admin'])
 def admin_panel(message):
@@ -343,7 +262,6 @@ def admin_panel(message):
     markup.add(types.InlineKeyboardButton("📊 Статистика", callback_data="admin_stats"))
     markup.add(types.InlineKeyboardButton("🔥 Конкурсы", callback_data="admin_contests"))
     markup.add(types.InlineKeyboardButton("🤝 Партнеры", callback_data="admin_partners"))
-    markup.add(types.InlineKeyboardButton("⚙️ Настройки", callback_data="admin_settings"))
     markup.add(types.InlineKeyboardButton("👤 Пользователи", callback_data="admin_users"))
     markup.add(types.InlineKeyboardButton("💎 Накрутка", callback_data="admin_cheat"))
     markup.add(types.InlineKeyboardButton("📢 Рассылка", callback_data="admin_broadcast"))
@@ -366,11 +284,6 @@ def admin_actions(call):
         markup.add(types.InlineKeyboardButton("➕ Добавить", callback_data="add_partner"))
         markup.add(types.InlineKeyboardButton("🗑 Удалить", callback_data="del_partner_list"))
         bot.edit_message_text("🤝 Партнеры:", chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=markup)
-    elif call.data == "admin_settings":
-        markup = types.InlineKeyboardMarkup(row_width=1)
-        markup.add(types.InlineKeyboardButton("💰 Награда за реф.", callback_data="change_ref"))
-        markup.add(types.InlineKeyboardButton("💸 Мин. вывод", callback_data="change_min"))
-        bot.edit_message_text("⚙️ Настройки:", chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=markup)
     elif call.data == "admin_cheat":
         markup = types.InlineKeyboardMarkup(row_width=2)
         markup.add(types.InlineKeyboardButton("+100", callback_data=f"cheat_{ADMIN_ID}_100"))
@@ -390,16 +303,6 @@ def cheat(call):
     cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (int(amount), int(uid)))
     conn.commit()
     bot.answer_callback_query(call.id, f"✅ +{amount}")
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('change_'))
-def change_setting(call):
-    key = "ref_reward" if call.data == "change_ref" else "min_withdraw"
-    msg = bot.send_message(call.message.chat.id, f"Новое значение для {key}:")
-    bot.register_next_step_handler(msg, lambda m: save_setting(m, key))
-
-def save_setting(message, key):
-    set_setting(key, message.text)
-    bot.reply_to(message, f"✅ Обновлено: {message.text}")
 
 def admin_user_manage(message):
     if message.text.lower() == 'все':
