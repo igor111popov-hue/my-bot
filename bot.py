@@ -1,12 +1,10 @@
-
 import os
 import sqlite3
 import random
 import string
 import threading
-import time
-
 from datetime import datetime, timedelta
+
 from flask import Flask
 from dotenv import load_dotenv
 import telebot
@@ -26,10 +24,8 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
 if not TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN")
-
 if not BOT_LINK:
     raise RuntimeError("Не задан BOT_LINK")
-
 if ADMIN_ID <= 0:
     raise RuntimeError("Не задан ADMIN_ID")
 
@@ -50,11 +46,7 @@ def home():
 
 def run_web():
     port = int(os.environ.get("PORT", "10000"))
-    app.run(
-        host="0.0.0.0",
-        port=port,
-        use_reloader=False
-    )
+    app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 
 # ==========================================
@@ -68,8 +60,41 @@ conn = sqlite3.connect(
 
 conn.execute("PRAGMA journal_mode=WAL")
 conn.execute("PRAGMA busy_timeout=5000")
+conn.execute("PRAGMA foreign_keys=ON")
 
 cursor = conn.cursor()
+
+db_lock = threading.RLock()
+
+
+def db(query, params=(), commit=True, fetch=None):
+    """
+    Универсальный хелпер для работы с БД.
+    fetch: None | 'one' | 'all'
+    """
+    with db_lock:
+        try:
+            cursor.execute(query, params)
+            if commit:
+                conn.commit()
+            if fetch == "one":
+                return cursor.fetchone()
+            if fetch == "all":
+                return cursor.fetchall()
+            return None
+        except sqlite3.Error as e:
+            print(f"[DB ERROR] {e}\nSQL: {query}\nParams: {params}")
+            if commit:
+                conn.rollback()
+            raise
+
+
+def db_rowcount(query, params=()):
+    with db_lock:
+        cursor.execute(query, params)
+        conn.commit()
+        return cursor.rowcount
+
 
 cursor.execute("""
 CREATE TABLE IF NOT EXISTS users (
@@ -118,7 +143,8 @@ CREATE TABLE IF NOT EXISTS anon_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     to_user_id INTEGER,
     from_user_id INTEGER,
-    message TEXT
+    message TEXT,
+    timestamp TEXT
 )
 """)
 
@@ -143,12 +169,21 @@ CREATE TABLE IF NOT EXISTS message_log (
 conn.commit()
 
 
+def ensure_column(table, column, ddl):
+    """Добавляет колонку, если её нет (SQLite не умеет IF NOT EXISTS для ALTER)."""
+    with db_lock:
+        cursor.execute(f"PRAGMA table_info({table})")
+        cols = [row[1] for row in cursor.fetchall()]
+        if column not in cols:
+            cursor.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+            conn.commit()
+
+
+ensure_column("anon_messages", "timestamp", "timestamp TEXT")
+
+
 def init_setting(key, value):
-    cursor.execute(
-        "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
-        (key, value)
-    )
-    conn.commit()
+    db("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (key, value))
 
 
 init_setting("ref_reward", "10")
@@ -157,24 +192,26 @@ init_setting("spam_limit", "5")
 init_setting("spam_time", "10")
 
 
-def get_setting(key):
-    cursor.execute(
-        "SELECT value FROM settings WHERE key = ?",
-        (key,)
-    )
-    result = cursor.fetchone()
-    return result[0] if result else None
+def get_setting(key, default=None):
+    row = db("SELECT value FROM settings WHERE key = ?", (key,), fetch="one")
+    return row[0] if row else default
+
+
+def get_setting_int(key, default):
+    try:
+        return int(get_setting(key, default))
+    except (TypeError, ValueError):
+        return default
 
 
 def get_user(user_id):
-    cursor.execute("""
+    return db("""
         SELECT username, referrer_id, subscribed, balance,
-        reputation, last_bonus, last_roulette,
-        withdraw_requested, is_banned, anon_id,
-        ai_mode, daily_quest
+               reputation, last_bonus, last_roulette,
+               withdraw_requested, is_banned, anon_id,
+               ai_mode, daily_quest
         FROM users WHERE user_id = ?
-    """, (user_id,))
-    return cursor.fetchone()
+    """, (user_id,), fetch="one")
 
 
 # ==========================================
@@ -182,12 +219,7 @@ def get_user(user_id):
 # ==========================================
 
 def generate_anon_id():
-    return ''.join(
-        random.choices(
-            string.ascii_lowercase + string.digits,
-            k=8
-        )
-    )
+    return ''.join(random.choices(string.ascii_lowercase + string.digits, k=8))
 
 
 def get_rank(count):
@@ -205,58 +237,59 @@ def get_rank(count):
 
 
 def is_subscribed(user_id):
+    """
+    True  — подписан
+    False — не подписан
+    None  — не удалось проверить (ошибка API / CHANNEL_ID не задан)
+    """
     if not CHANNEL_ID:
-        return True
-
+        return None
     try:
-        member = bot.get_chat_member(
-            CHANNEL_ID,
-            user_id
-        )
-        return member.status in [
-            "member",
-            "administrator",
-            "creator"
-        ]
+        member = bot.get_chat_member(CHANNEL_ID, user_id)
+        return member.status in ["member", "administrator", "creator"]
     except Exception as error:
         print("Ошибка проверки подписки:", error)
-        return False
+        return None
 
 
 def update_subscription(user_id):
-    cursor.execute(
+    """
+    'updated' | 'already' | 'not_subbed' | 'error' | 'no_user'
+    """
+    row = db(
         "SELECT subscribed, referrer_id FROM users WHERE user_id = ?",
-        (user_id,)
+        (user_id,), fetch="one"
     )
-
-    row = cursor.fetchone()
-
     if not row:
-        return False
+        return "no_user"
 
     if row[0] == 1:
-        return False
+        return "already"
 
-    if not is_subscribed(user_id):
-        return False
+    sub_status = is_subscribed(user_id)
+    if sub_status is None:
+        return "error"
+    if sub_status is False:
+        return "not_subbed"
 
-    cursor.execute(
-        "UPDATE users SET subscribed = 1 WHERE user_id = ?",
-        (user_id,)
-    )
+    with db_lock:
+        cursor.execute("""
+            UPDATE users SET subscribed = 1
+            WHERE user_id = ? AND subscribed = 0
+        """, (user_id,))
+        conn.commit()
+        changed = cursor.rowcount > 0
+
+    if not changed:
+        return "already"
 
     referrer_id = row[1]
-
     if referrer_id:
-        reward = int(get_setting("ref_reward") or 10)
+        reward = get_setting_int("ref_reward", 10)
+        db("UPDATE users SET balance = balance + ? WHERE user_id = ?",
+           (reward, referrer_id))
 
-        cursor.execute(
-            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-            (reward, referrer_id)
-        )
-
-    conn.commit()
-    return True
+    return "updated"
 
 
 # ==========================================
@@ -264,47 +297,17 @@ def update_subscription(user_id):
 # ==========================================
 
 CHAT_BASE = {
-    "привет": [
-        "Привет! 👋",
-        "Здравствуй!",
-        "Хай! Как дела?"
-    ],
-    "как дела": [
-        "Отлично! А у тебя?",
-        "Всё супер! 🚀",
-        "Нормально, работаю."
-    ],
-    "спасибо": [
-        "Пожалуйста! 😊",
-        "Обращайся!",
-        "Всегда рад помочь!"
-    ],
-    "пока": [
-        "До встречи! 👋",
-        "Пока!",
-        "Удачи!"
-    ],
-    "ты кто": [
-        "Я бот-помощник этого канала. 🤖",
-        "Я твой цифровой друг!"
-    ],
-    "баллы": [
-        "Баллы можно получить за рефералов, рулетку и бонусы."
-    ]
+    "привет": ["Привет! 👋", "Здравствуй!", "Хай! Как дела?"],
+    "как дела": ["Отлично! А у тебя?", "Всё супер! 🚀", "Нормально, работаю."],
+    "спасибо": ["Пожалуйста! 😊", "Обращайся!", "Всегда рад помочь!"],
+    "пока": ["До встречи! 👋", "Пока!", "Удачи!"],
+    "ты кто": ["Я бот-помощник этого канала. 🤖", "Я твой цифровой друг!"],
+    "баллы": ["Баллы можно получить за рефералов, рулетку и бонусы."]
 }
 
-
 BAD_WORDS = [
-    "хуй",
-    "пизда",
-    "бля",
-    "ебал",
-    "сука",
-    "долбоеб",
-    "мудак",
-    "залупа",
-    "гандон",
-    "шлюха"
+    "хуй", "пизда", "бля", "ебал", "сука",
+    "долбоеб", "мудак", "залупа", "гандон", "шлюха"
 ]
 
 
@@ -314,23 +317,21 @@ def check_bad_words(text):
 
 
 # ==========================================
-# АНТИСPАМ
+# АНТИСПАМ
 # ==========================================
 
-def is_spamming(user_id):
-    limit = int(get_setting("spam_limit"))
-    seconds = int(get_setting("spam_time"))
+def is_spamming(user_id, chat_id):
+    limit = get_setting_int("spam_limit", 5)
+    seconds = get_setting_int("spam_time", 10)
 
-    time_ago = (
-        datetime.now() - timedelta(seconds=seconds)
-    ).strftime("%Y-%m-%d %H:%M:%S")
+    time_ago = (datetime.now() - timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S")
 
-    cursor.execute("""
+    row = db("""
         SELECT COUNT(*) FROM message_log
-        WHERE user_id = ? AND timestamp > ?
-    """, (user_id, time_ago))
+        WHERE user_id = ? AND chat_id = ? AND timestamp > ?
+    """, (user_id, chat_id, time_ago), fetch="one")
 
-    return cursor.fetchone()[0] >= limit
+    return (row[0] if row else 0) >= limit
 
 
 # ==========================================
@@ -346,47 +347,26 @@ def start(message):
     args = message.text.split(maxsplit=1)
 
     # АНОНИМНЫЕ СООБЩЕНИЯ
-
     if len(args) > 1 and args[1].startswith("anon_"):
         anon_id = args[1][5:]
 
-        cursor.execute(
-            "SELECT user_id FROM users WHERE anon_id = ?",
-            (anon_id,)
-        )
-
-        target = cursor.fetchone()
+        target = db("SELECT user_id FROM users WHERE anon_id = ?",
+                    (anon_id,), fetch="one")
 
         if not target:
-            return bot.reply_to(
-                message,
-                "❌ Ссылка не найдена."
-            )
+            return bot.reply_to(message, "❌ Ссылка не найдена.")
 
         if target[0] == user_id:
-            return bot.reply_to(
-                message,
-                "Нельзя отправить сообщение самому себе."
-            )
+            return bot.reply_to(message, "Нельзя отправить сообщение самому себе.")
 
-        cursor.execute("""
-            INSERT OR REPLACE INTO anon_sessions
-            (sender_id, target_id)
-            VALUES (?, ?)
-        """, (user_id, target[0]))
+        db("INSERT OR REPLACE INTO anon_sessions (sender_id, target_id) VALUES (?, ?)",
+           (user_id, target[0]))
 
-        conn.commit()
-
-        return bot.reply_to(
-            message,
-            "🕵️ Напиши анонимное сообщение. Для отмены /cancel"
-        )
+        return bot.reply_to(message, "🕵️ Напиши анонимное сообщение. Для отмены /cancel")
 
     referrer_id = None
-
     if len(args) > 1 and args[1].isdigit():
         referrer_id = int(args[1])
-
     if referrer_id == user_id:
         referrer_id = None
 
@@ -401,91 +381,52 @@ def start(message):
             "Получи бонус",
             "Крути рулетку"
         ]
-
         quest = random.choice(quests)
 
-        subscribed = 1 if is_subscribed(user_id) else 0
+        sub_status = is_subscribed(user_id)
+        subscribed = 1 if sub_status is True else 0
 
-        cursor.execute("""
+        db("""
             INSERT INTO users
             (user_id, referrer_id, username, subscribed,
              balance, anon_id, daily_quest)
             VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-            user_id,
-            referrer_id,
-            username,
-            subscribed,
-            0,
-            anon_id,
-            quest
-        ))
-
-        conn.commit()
+        """, (user_id, referrer_id, username, subscribed, 0, anon_id, quest))
 
         if referrer_id and subscribed:
-            reward = int(get_setting("ref_reward"))
-
-            cursor.execute("""
-                UPDATE users
-                SET balance = balance + ?
-                WHERE user_id = ?
-            """, (reward, referrer_id))
-
-            conn.commit()
+            reward = get_setting_int("ref_reward", 10)
+            db("UPDATE users SET balance = balance + ? WHERE user_id = ?",
+               (reward, referrer_id))
 
         try:
-            bot.send_message(
-                ADMIN_ID,
-                f"🆕 Новый пользователь: @{username} ({user_id})"
-            )
+            bot.send_message(ADMIN_ID, f"🆕 Новый пользователь: @{username} ({user_id})")
         except Exception:
             pass
-
     else:
-        cursor.execute(
-            "UPDATE users SET username = ? WHERE user_id = ?",
-            (username, user_id)
-        )
-        conn.commit()
-
+        db("UPDATE users SET username = ? WHERE user_id = ?", (username, user_id))
         update_subscription(user_id)
 
     user = get_user(user_id)
 
-    markup = types.ReplyKeyboardMarkup(
-        resize_keyboard=True,
-        row_width=2
-    )
-
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     buttons = [
-        "👤 Профиль",
-        "🏆 Топ",
-        "🎁 Бонус",
-        "🎲 Рулетка",
-        "🔥 Конкурсы",
-        "🤝 Партнеры",
-        "💸 Вывести",
-        "🤖 Стиль",
-        "❓ Помощь",
-        "✅ Проверить подписку"
+        "👤 Профиль", "🏆 Топ",
+        "🎁 Бонус", "🎲 Рулетка",
+        "🔥 Конкурсы", "🤝 Партнеры",
+        "💸 Вывести", "🤖 Стиль",
+        "❓ Помощь", "✅ Проверить подписку"
     ]
-
     for i in range(0, len(buttons), 2):
-        markup.add(
-            types.KeyboardButton(buttons[i]),
-            types.KeyboardButton(buttons[i + 1])
-        )
+        markup.add(types.KeyboardButton(buttons[i]),
+                   types.KeyboardButton(buttons[i + 1]))
 
-    cursor.execute("""
+    refs_row = db("""
         SELECT COUNT(*) FROM users
         WHERE referrer_id = ? AND subscribed = 1
-    """, (user_id,))
-
-    refs = cursor.fetchone()[0]
+    """, (user_id,), fetch="one")
+    refs = refs_row[0] if refs_row else 0
 
     rank = get_rank(refs)
-
     anon_link = f"{BOT_LINK}?start=anon_{user[9]}"
 
     welcome = (
@@ -502,12 +443,7 @@ def start(message):
         f"`{anon_link}`"
     )
 
-    bot.reply_to(
-        message,
-        welcome,
-        parse_mode="Markdown",
-        reply_markup=markup
-    )
+    bot.reply_to(message, welcome, parse_mode="Markdown", reply_markup=markup)
 
 
 # ==========================================
@@ -519,28 +455,28 @@ def menu(message):
     start(message)
 
 
+def _reply_sub_status(message, result):
+    if result == "updated":
+        bot.reply_to(message, "✅ Подписка подтверждена!")
+    elif result == "already":
+        bot.reply_to(message, "✅ Подписка уже подтверждена.")
+    elif result == "not_subbed":
+        bot.reply_to(message, "❌ Сначала подпишись на канал.")
+    elif result == "error":
+        bot.reply_to(message, "⚠️ Не удалось проверить подписку. Попробуй позже.")
+    else:
+        bot.reply_to(message, "Нажми /start")
+
+
 @bot.message_handler(commands=["check"])
 def check(message):
-    if update_subscription(message.from_user.id):
-        bot.reply_to(message, "✅ Подписка подтверждена!")
-    elif is_subscribed(message.from_user.id):
-        bot.reply_to(message, "✅ Подписка уже подтверждена.")
-    else:
-        bot.reply_to(message, "❌ Сначала подпишись на канал.")
+    _reply_sub_status(message, update_subscription(message.from_user.id))
 
 
 @bot.message_handler(commands=["cancel"])
 def cancel(message):
-    cursor.execute(
-        "DELETE FROM anon_sessions WHERE sender_id = ?",
-        (message.from_user.id,)
-    )
-    conn.commit()
-
-    bot.reply_to(
-        message,
-        "Отправка анонимного сообщения отменена."
-    )
+    db("DELETE FROM anon_sessions WHERE sender_id = ?", (message.from_user.id,))
+    bot.reply_to(message, "Отправка анонимного сообщения отменена.")
 
 
 # ==========================================
@@ -548,34 +484,24 @@ def cancel(message):
 # ==========================================
 
 @bot.message_handler(func=lambda m: m.text in [
-    "👤 Профиль",
-    "🏆 Топ",
-    "🎁 Бонус",
-    "🎲 Рулетка",
-    "🔥 Конкурсы",
-    "🤝 Партнеры",
-    "💸 Вывести",
-    "🤖 Стиль",
-    "❓ Помощь",
-    "✅ Проверить подписку"
+    "👤 Профиль", "🏆 Топ", "🎁 Бонус", "🎲 Рулетка",
+    "🔥 Конкурсы", "🤝 Партнеры", "💸 Вывести",
+    "🤖 Стиль", "❓ Помощь", "✅ Проверить подписку"
 ])
 def buttons(message):
     uid = message.from_user.id
     user = get_user(uid)
-
     if not user:
         return bot.reply_to(message, "Нажми /start")
 
     text = message.text
 
     if text == "👤 Профиль":
-        cursor.execute("""
+        row = db("""
             SELECT COUNT(*) FROM users
             WHERE referrer_id = ? AND subscribed = 1
-        """, (uid,))
-
-        refs = cursor.fetchone()[0]
-
+        """, (uid,), fetch="one")
+        refs = row[0] if row else 0
         bot.reply_to(
             message,
             f"👤 Профиль\n"
@@ -585,7 +511,7 @@ def buttons(message):
         )
 
     elif text == "🏆 Топ":
-        cursor.execute("""
+        rows = db("""
             SELECT u.username, COUNT(r.user_id)
             FROM users u
             JOIN users r ON r.referrer_id = u.user_id
@@ -593,170 +519,111 @@ def buttons(message):
             GROUP BY u.user_id
             ORDER BY COUNT(r.user_id) DESC
             LIMIT 10
-        """)
+        """, fetch="all")
 
-        rows = cursor.fetchall()
+        if not rows:
+            return bot.reply_to(message, "Пока пусто.")
 
         result = "🏆 ТОП-10\n\n"
-
         for i, row in enumerate(rows, 1):
             result += f"{i}. @{row[0]} — {row[1]}\n"
-
-        bot.reply_to(message, result if rows else "Пока пусто.")
+        bot.reply_to(message, result)
 
     elif text == "🎁 Бонус":
         now = datetime.now()
+        threshold = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
 
-        if user[5]:
-            last = datetime.strptime(
-                user[5],
-                "%Y-%m-%d %H:%M:%S"
-            )
-
-            if now - last < timedelta(days=1):
-                return bot.reply_to(message, "❌ Бонус уже получен!")
-
-        cursor.execute("""
-            UPDATE users
-            SET balance = balance + 5, last_bonus = ?
+        changed = db_rowcount("""
+            UPDATE users SET balance = balance + 5, last_bonus = ?
             WHERE user_id = ?
-        """, (now.strftime("%Y-%m-%d %H:%M:%S"), uid))
+              AND (last_bonus IS NULL OR last_bonus < ?)
+        """, (now.strftime("%Y-%m-%d %H:%M:%S"), uid, threshold))
 
-        conn.commit()
-
+        if changed == 0:
+            return bot.reply_to(message, "❌ Бонус уже получен!")
         bot.reply_to(message, "🎁 Ты получил +5 баллов!")
 
     elif text == "🎲 Рулетка":
         now = datetime.now()
-
-        if user[6]:
-            last = datetime.strptime(
-                user[6],
-                "%Y-%m-%d %H:%M:%S"
-            )
-
-            if now - last < timedelta(days=1):
-                return bot.reply_to(message, "❌ Рулетка доступна раз в день!")
-
+        threshold = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
         win = random.randint(1, 50)
 
-        cursor.execute("""
+        changed = db_rowcount("""
             UPDATE users
             SET balance = balance + ?, last_roulette = ?
             WHERE user_id = ?
-        """, (
-            win,
-            now.strftime("%Y-%m-%d %H:%M:%S"),
-            uid
-        ))
+              AND (last_roulette IS NULL OR last_roulette < ?)
+        """, (win, now.strftime("%Y-%m-%d %H:%M:%S"), uid, threshold))
 
-        conn.commit()
-
-        bot.reply_to(
-            message,
-            f"🎲 Ты выиграл {win} баллов!"
-        )
+        if changed == 0:
+            return bot.reply_to(message, "❌ Рулетка доступна раз в день!")
+        bot.reply_to(message, f"🎲 Ты выиграл {win} баллов!")
 
     elif text == "🔥 Конкурсы":
-        cursor.execute("""
+        rows = db("""
             SELECT title, prize, end_date
             FROM contests
             WHERE end_date >= ?
-        """, (datetime.now().strftime("%Y-%m-%d"),))
+        """, (datetime.now().strftime("%Y-%m-%d"),), fetch="all")
 
-        rows = cursor.fetchall()
+        if not rows:
+            return bot.reply_to(message, "Сейчас конкурсов нет.")
 
         result = "🔥 КОНКУРСЫ\n\n"
-
         for title, prize, date in rows:
             result += f"🏆 {title}\n🎁 {prize}\n📅 {date}\n\n"
-
-        bot.reply_to(
-            message,
-            result if rows else "Сейчас конкурсов нет."
-        )
+        bot.reply_to(message, result)
 
     elif text == "🤝 Партнеры":
-        cursor.execute("SELECT title, link FROM partners")
-        rows = cursor.fetchall()
+        rows = db("SELECT title, link FROM partners", fetch="all")
+        if not rows:
+            return bot.reply_to(message, "Партнеров пока нет.")
 
         result = "🤝 ПАРТНЕРЫ\n\n"
-
         for title, link in rows:
             result += f"• [{title}]({link})\n"
-
-        bot.reply_to(
-            message,
-            result if rows else "Партнеров пока нет.",
-            parse_mode="Markdown",
-            disable_web_page_preview=True
-        )
+        bot.reply_to(message, result, parse_mode="Markdown",
+                     disable_web_page_preview=True)
 
     elif text == "💸 Вывести":
-        minimum = int(get_setting("min_withdraw"))
+        minimum = get_setting_int("min_withdraw", 50)
 
         if user[3] < minimum:
-            return bot.reply_to(
-                message,
-                f"❌ Минимум для вывода: {minimum} баллов."
-            )
-
+            return bot.reply_to(message, f"❌ Минимум для вывода: {minimum} баллов.")
         if user[7]:
-            return bot.reply_to(
-                message,
-                "⏳ Заявка уже ожидает рассмотрения."
-            )
+            return bot.reply_to(message, "⏳ Заявка уже ожидает рассмотрения.")
 
-        cursor.execute("""
-            UPDATE users
-            SET withdraw_requested = balance
-            WHERE user_id = ?
-        """, (uid,))
-
-        conn.commit()
+        db("UPDATE users SET withdraw_requested = balance WHERE user_id = ?", (uid,))
 
         markup = types.InlineKeyboardMarkup()
-
         markup.add(
-            types.InlineKeyboardButton(
-                "✅ Одобрить",
-                callback_data=f"approve_{uid}"
-            ),
-            types.InlineKeyboardButton(
-                "❌ Отклонить",
-                callback_data=f"decline_{uid}"
-            )
+            types.InlineKeyboardButton("✅ Одобрить", callback_data=f"approve_{uid}"),
+            types.InlineKeyboardButton("❌ Отклонить", callback_data=f"decline_{uid}")
         )
 
-        bot.send_message(
-            ADMIN_ID,
-            f"💸 Заявка от @{user[0]}\nСумма: {user[3]} баллов",
-            reply_markup=markup
-        )
+        try:
+            bot.send_message(
+                ADMIN_ID,
+                f"💸 Заявка от @{user[0]}\nСумма: {user[3]} баллов",
+                reply_markup=markup
+            )
+        except Exception as error:
+            print("Ошибка отправки заявки админу:", error)
+            db("UPDATE users SET withdraw_requested = 0 WHERE user_id = ?", (uid,))
+            return bot.reply_to(message, "⚠️ Не удалось отправить заявку. Попробуй позже.")
 
         bot.reply_to(message, "✅ Заявка отправлена!")
 
     elif text == "🤖 Стиль":
         markup = types.InlineKeyboardMarkup(row_width=2)
-
         for mode, title in [
             ("обычный", "😊 Обычный"),
             ("смешной", "😂 Смешной"),
             ("грубый", "😡 Грубый"),
             ("мемный", "🤪 Мемный")
         ]:
-            markup.add(
-                types.InlineKeyboardButton(
-                    title,
-                    callback_data=f"mode_{mode}"
-                )
-            )
-
-        bot.reply_to(
-            message,
-            "Выбери стиль общения:",
-            reply_markup=markup
-        )
+            markup.add(types.InlineKeyboardButton(title, callback_data=f"mode_{mode}"))
+        bot.reply_to(message, "Выбери стиль общения:", reply_markup=markup)
 
     elif text == "❓ Помощь":
         bot.reply_to(
@@ -769,16 +636,11 @@ def buttons(message):
         )
 
     elif text == "✅ Проверить подписку":
-        if update_subscription(uid):
-            bot.reply_to(message, "✅ Подписка подтверждена!")
-        elif is_subscribed(uid):
-            bot.reply_to(message, "✅ Подписка уже подтверждена.")
-        else:
-            bot.reply_to(message, "❌ Сначала подпишись на канал.")
+        _reply_sub_status(message, update_subscription(uid))
 
 
 # ==========================================
-# АНОНИМНЫЕ СООБЩЕНИЯ И ЛИЧНЫЕ СООБЩЕНИЯ
+# АНОНИМНЫЕ И ЛИЧНЫЕ СООБЩЕНИЯ
 # ==========================================
 
 @bot.message_handler(
@@ -789,57 +651,39 @@ def buttons(message):
 def private_message(message):
     uid = message.from_user.id
 
-    cursor.execute(
-        "SELECT target_id FROM anon_sessions WHERE sender_id = ?",
-        (uid,)
-    )
-
-    session = cursor.fetchone()
+    session = db("SELECT target_id FROM anon_sessions WHERE sender_id = ?",
+                 (uid,), fetch="one")
 
     if session:
         target_id = session[0]
+        text = message.text
 
         try:
-            bot.send_message(
-                target_id,
-                f"🕵️ Анонимное сообщение:\n\n{message.text}"
-            )
+            bot.send_message(target_id, f"🕵️ Анонимное сообщение:\n\n{text}")
         except Exception:
-            return bot.reply_to(
-                message,
-                "❌ Не удалось доставить сообщение."
-            )
+            db("DELETE FROM anon_sessions WHERE sender_id = ?", (uid,))
+            return bot.reply_to(message, "❌ Не удалось доставить сообщение.")
 
-        cursor.execute(
-            "DELETE FROM anon_sessions WHERE sender_id = ?",
-            (uid,)
-        )
-        conn.commit()
+        db("""
+            INSERT INTO anon_messages (to_user_id, from_user_id, message, timestamp)
+            VALUES (?, ?, ?, ?)
+        """, (target_id, uid, text, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
 
-        return bot.reply_to(
-            message,
-            "✅ Анонимное сообщение отправлено!"
-        )
+        db("DELETE FROM anon_sessions WHERE sender_id = ?", (uid,))
+        return bot.reply_to(message, "✅ Анонимное сообщение отправлено!")
 
     user = get_user(uid)
-
     if not user:
         return bot.reply_to(message, "Нажми /start")
-
     if user[8]:
         return bot.reply_to(message, "⛔ Ты заблокирован.")
-
     if check_bad_words(message.text):
         return bot.reply_to(message, "⚠️ Пожалуйста, без мата.")
 
     text = message.text.lower()
-
     for key, replies in CHAT_BASE.items():
         if key in text:
-            return bot.reply_to(
-                message,
-                random.choice(replies)
-            )
+            return bot.reply_to(message, random.choice(replies))
 
     modes = {
         "обычный": "Извини, я не понял. Напиши /menu.",
@@ -847,57 +691,41 @@ def private_message(message):
         "грубый": "Чего? Напиши /menu.",
         "мемный": "Чё, братан? Жми /menu 🚀"
     }
-
-    bot.reply_to(
-        message,
-        modes.get(user[10], modes["обычный"])
-    )
+    bot.reply_to(message, modes.get(user[10], modes["обычный"]))
 
 
 # ==========================================
 # ГРУППОВОЙ ЧАТ И МОДЕРАЦИЯ
 # ==========================================
 
-@bot.message_handler(
-    func=lambda m: m.chat.type in ["group", "supergroup"]
-)
+@bot.message_handler(func=lambda m: m.chat.type in ["group", "supergroup"])
 def group_message(message):
     text = message.text or message.caption or ""
-
     if not text:
         return
 
     if check_bad_words(text):
         try:
-            bot.delete_message(
-                message.chat.id,
-                message.message_id
-            )
+            bot.delete_message(message.chat.id, message.message_id)
             bot.reply_to(message, "⚠️ Мат запрещен!")
         except Exception:
             pass
         return
 
-    cursor.execute("""
-        INSERT INTO message_log
-        (user_id, chat_id, message_id, text, timestamp)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    db("""
+        INSERT INTO message_log (user_id, chat_id, message_id, text, timestamp)
         VALUES (?, ?, ?, ?, ?)
-    """, (
-        message.from_user.id,
-        message.chat.id,
-        message.message_id,
-        text,
-        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    ))
+    """, (message.from_user.id, message.chat.id, message.message_id, text, now_str))
 
-    conn.commit()
+    # Чистим логи старше суток
+    old = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    db("DELETE FROM message_log WHERE timestamp < ?", (old,))
 
-    if is_spamming(message.from_user.id):
+    if is_spamming(message.from_user.id, message.chat.id):
         try:
-            bot.delete_message(
-                message.chat.id,
-                message.message_id
-            )
+            bot.delete_message(message.chat.id, message.message_id)
         except Exception:
             pass
 
@@ -906,34 +734,14 @@ def group_message(message):
 # INLINE-КНОПКИ
 # ==========================================
 
-@bot.callback_query_handler(
-    func=lambda c: c.data.startswith("mode_")
-)
+@bot.callback_query_handler(func=lambda c: c.data.startswith("mode_"))
 def change_mode(call):
     mode = call.data[5:]
+    if mode not in ["обычный", "смешной", "грубый", "мемный"]:
+        return bot.answer_callback_query(call.id, "Неизвестный стиль")
 
-    if mode not in [
-        "обычный",
-        "смешной",
-        "грубый",
-        "мемный"
-    ]:
-        return bot.answer_callback_query(
-            call.id,
-            "Неизвестный стиль"
-        )
-
-    cursor.execute("""
-        UPDATE users SET ai_mode = ?
-        WHERE user_id = ?
-    """, (mode, call.from_user.id))
-
-    conn.commit()
-
-    bot.answer_callback_query(
-        call.id,
-        f"Стиль изменён: {mode}"
-    )
+    db("UPDATE users SET ai_mode = ? WHERE user_id = ?", (mode, call.from_user.id))
+    bot.answer_callback_query(call.id, f"Стиль изменён: {mode}")
 
 
 @bot.callback_query_handler(
@@ -941,74 +749,53 @@ def change_mode(call):
 )
 def withdrawal(call):
     if call.from_user.id != ADMIN_ID:
-        return bot.answer_callback_query(
-            call.id,
-            "Нет доступа",
-            show_alert=True
-        )
+        return bot.answer_callback_query(call.id, "Нет доступа", show_alert=True)
 
-    action, raw_id = call.data.split("_", 1)
-    target_id = int(raw_id)
+    try:
+        action, raw_id = call.data.split("_", 1)
+        target_id = int(raw_id)
+    except ValueError:
+        return bot.answer_callback_query(call.id, "Некорректная команда")
 
-    cursor.execute("""
+    row = db("""
         SELECT balance, withdraw_requested
         FROM users WHERE user_id = ?
-    """, (target_id,))
-
-    row = cursor.fetchone()
+    """, (target_id,), fetch="one")
 
     if not row or not row[1]:
-        return bot.answer_callback_query(
-            call.id,
-            "Заявка уже обработана."
-        )
+        return bot.answer_callback_query(call.id, "Заявка уже обработана.")
 
     balance, requested = row
 
     if action == "approve":
         amount = min(balance, requested)
 
-        cursor.execute("""
-            UPDATE users
-            SET balance = balance - ?,
-                withdraw_requested = 0
-            WHERE user_id = ?
-        """, (amount, target_id))
+        with db_lock:
+            cursor.execute("""
+                UPDATE users
+                SET balance = balance - ?, withdraw_requested = 0
+                WHERE user_id = ? AND withdraw_requested > 0
+            """, (amount, target_id))
+            conn.commit()
+            ok = cursor.rowcount > 0
+
+        if not ok:
+            return bot.answer_callback_query(call.id, "Заявка уже обработана.")
 
         answer = f"Одобрено: {amount} баллов"
-
         try:
-            bot.send_message(
-                target_id,
-                f"✅ Вывод одобрен. Списано {amount} баллов."
-            )
+            bot.send_message(target_id, f"✅ Вывод одобрен. Списано {amount} баллов.")
         except Exception:
             pass
-
     else:
-        cursor.execute("""
-            UPDATE users
-            SET withdraw_requested = 0
-            WHERE user_id = ?
-        """, (target_id,))
-
+        db("UPDATE users SET withdraw_requested = 0 WHERE user_id = ?", (target_id,))
         answer = "Заявка отклонена. Баллы сохранены."
-
         try:
-            bot.send_message(
-                target_id,
-                "❌ Заявка отклонена. Баллы сохранены."
-            )
+            bot.send_message(target_id, "❌ Заявка отклонена. Баллы сохранены.")
         except Exception:
             pass
 
-    conn.commit()
-
-    bot.answer_callback_query(
-        call.id,
-        answer,
-        show_alert=True
-    )
+    bot.answer_callback_query(call.id, answer, show_alert=True)
 
 
 # ==========================================
@@ -1021,66 +808,33 @@ def admin_panel(message):
         return
 
     markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("📊 Статистика", callback_data="admin_stats"))
+    markup.add(types.InlineKeyboardButton("💎 Накрутка", callback_data="admin_cheat"))
 
-    markup.add(
-        types.InlineKeyboardButton(
-            "📊 Статистика",
-            callback_data="admin_stats"
-        )
-    )
-
-    markup.add(
-        types.InlineKeyboardButton(
-            "💎 Накрутка",
-            callback_data="admin_cheat"
-        )
-    )
-
-    bot.reply_to(
-        message,
-        "👑 Админ-панель",
-        reply_markup=markup
-    )
+    bot.reply_to(message, "👑 Админ-панель", reply_markup=markup)
 
 
-@bot.callback_query_handler(
-    func=lambda c: c.data.startswith("admin_")
-)
+@bot.callback_query_handler(func=lambda c: c.data.startswith("admin_"))
 def admin_actions(call):
     if call.from_user.id != ADMIN_ID:
-        return bot.answer_callback_query(
-            call.id,
-            "Нет доступа"
-        )
+        return bot.answer_callback_query(call.id, "Нет доступа")
 
     if call.data == "admin_stats":
-        cursor.execute("SELECT COUNT(*) FROM users")
-        users = cursor.fetchone()[0]
-
-        cursor.execute("""
-            SELECT COUNT(*) FROM users
-            WHERE subscribed = 1
-        """)
-        subscribed = cursor.fetchone()[0]
-
+        users = db("SELECT COUNT(*) FROM users", fetch="one")[0]
+        subscribed = db("SELECT COUNT(*) FROM users WHERE subscribed = 1", fetch="one")[0]
         bot.answer_callback_query(
             call.id,
-            f"👥 Пользователей: {users}\n"
-            f"✅ Подписаны: {subscribed}",
+            f"👥 Пользователей: {users}\n✅ Подписаны: {subscribed}",
             show_alert=True
         )
 
     elif call.data == "admin_cheat":
         markup = types.InlineKeyboardMarkup()
-
         for amount in [100, 500, 1000]:
-            markup.add(
-                types.InlineKeyboardButton(
-                    f"+{amount}",
-                    callback_data=f"cheat_{ADMIN_ID}_{amount}"
-                )
-            )
-
+            markup.add(types.InlineKeyboardButton(
+                f"+{amount}",
+                callback_data=f"cheat_{ADMIN_ID}_{amount}"
+            ))
         bot.edit_message_text(
             "💎 Выбери количество баллов:",
             call.message.chat.id,
@@ -1089,42 +843,22 @@ def admin_actions(call):
         )
 
 
-@bot.callback_query_handler(
-    func=lambda c: c.data.startswith("cheat_")
-)
+@bot.callback_query_handler(func=lambda c: c.data.startswith("cheat_"))
 def cheat(call):
     if call.from_user.id != ADMIN_ID:
-        return bot.answer_callback_query(
-            call.id,
-            "Нет доступа"
-        )
+        return bot.answer_callback_query(call.id, "Нет доступа")
 
     try:
         _, uid, amount = call.data.split("_")
         uid = int(uid)
         amount = int(amount)
-
         if amount not in [100, 500, 1000]:
             raise ValueError()
-
     except ValueError:
-        return bot.answer_callback_query(
-            call.id,
-            "Некорректная команда"
-        )
+        return bot.answer_callback_query(call.id, "Некорректная команда")
 
-    cursor.execute("""
-        UPDATE users
-        SET balance = balance + ?
-        WHERE user_id = ?
-    """, (amount, uid))
-
-    conn.commit()
-
-    bot.answer_callback_query(
-        call.id,
-        f"✅ Начислено {amount} баллов"
-    )
+    db("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, uid))
+    bot.answer_callback_query(call.id, f"✅ Начислено {amount} баллов")
 
 
 # ==========================================
@@ -1135,36 +869,32 @@ def main():
     port = int(os.environ.get("PORT", "10000"))
 
     web_thread = threading.Thread(
-        target=run_web,
-        daemon=True,
-        name="flask-server"
+        target=run_web, daemon=True, name="flask-server"
     )
-
     web_thread.start()
-
     print(f"Flask запущен на порту {port}")
+
+    if not CHANNEL_ID:
+        print("⚠️ CHANNEL_ID не задан — проверка подписки отключена.")
 
     try:
         bot.remove_webhook()
+        print("Вебхук снят.")
+    except Exception as e:
+        print("Не удалось снять вебхук:", e)
 
+    try:
         print("Telegram-бот запускается...")
-
         bot.infinity_polling(
             timeout=20,
             long_polling_timeout=20,
             skip_pending=True,
             allowed_updates=["message", "callback_query"]
         )
-
     except Exception as error:
         print("Ошибка запуска бота:", error)
-
         if "409" in str(error) or "Conflict" in str(error):
-            print(
-                "ОШИБКА 409: другой экземпляр бота "
-                "использует этот токен."
-            )
-
+            print("ОШИБКА 409: другой экземпляр бота использует этот токен.")
         raise
 
 
